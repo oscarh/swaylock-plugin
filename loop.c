@@ -144,12 +144,12 @@ void loop_poll(struct loop *loop) {
 	}
 }
 
-void loop_add_fd(struct loop *loop, int fd, short mask,
+bool loop_add_fd(struct loop *loop, int fd, short mask,
 		void (*callback)(int fd, short mask, void *data), void *data) {
 	struct loop_fd_event *event = calloc(1, sizeof(struct loop_fd_event));
 	if (!event) {
 		swaylock_log(LOG_ERROR, "Unable to allocate memory for event");
-		return;
+		return false;
 	}
 	event->callback = callback;
 	event->data = data;
@@ -164,6 +164,7 @@ void loop_add_fd(struct loop *loop, int fd, short mask,
 	}
 
 	loop->fds[loop->fd_length++] = pfd;
+	return true;
 }
 
 struct loop_timer *loop_add_timer(struct loop *loop, int ms,
@@ -195,7 +196,9 @@ bool loop_remove_fd(struct loop *loop, int fd) {
 	size_t fd_index = 0;
 	struct loop_fd_event *event = NULL, *tmp_event = NULL;
 	wl_list_for_each_safe(event, tmp_event, &loop->fd_events, link) {
-		if (loop->fds[fd_index].fd == fd) {
+		// A removed event keeps its slot until the end of loop_poll, and
+		// its fd number may already be in use again.
+		if (!event->removed && loop->fds[fd_index].fd == fd) {
 			event->removed = true;
 			return true;
 		}

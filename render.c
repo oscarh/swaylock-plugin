@@ -4,6 +4,7 @@
 #include <wayland-client.h>
 #include "cairo.h"
 #include "background-image.h"
+#include "interactive.h"
 #include "swaylock.h"
 #include "log.h"
 
@@ -14,7 +15,8 @@ static void set_color_for_state(cairo_t *cairo, struct swaylock_state *state,
 		struct swaylock_colorset *colorset) {
 	if (state->input_state == INPUT_STATE_CLEAR) {
 		cairo_set_source_u32(cairo, colorset->cleared);
-	} else if (state->auth_state == AUTH_STATE_VALIDATING) {
+	} else if (state->auth_state == AUTH_STATE_VALIDATING ||
+			interactive_verifying(state)) {
 		cairo_set_source_u32(cairo, colorset->verifying);
 	} else if (state->auth_state == AUTH_STATE_INVALID) {
 		cairo_set_source_u32(cairo, colorset->wrong);
@@ -90,6 +92,28 @@ static void configure_font_drawing(cairo_t *cairo, struct swaylock_state *state,
 	cairo_font_options_destroy(fo);
 }
 
+// Draws text at the current point in the layout text colour, outlined when
+// an outline colour is set.
+static void show_layout_text(cairo_t *cairo, struct swaylock_state *state,
+		struct swaylock_surface *surface, const char *text) {
+	uint32_t outline = state->args.colors.layout_text_outline;
+	if ((outline & 0xFF) == 0) {
+		cairo_set_source_u32(cairo, state->args.colors.layout_text);
+		cairo_show_text(cairo, text);
+		return;
+	}
+	cairo_save(cairo);
+	cairo_text_path(cairo, text);
+	// half of the stroke lies outside the glyphs
+	cairo_set_line_width(cairo, 3.0 * surface->scale);
+	cairo_set_line_join(cairo, CAIRO_LINE_JOIN_ROUND);
+	cairo_set_source_u32(cairo, outline);
+	cairo_stroke_preserve(cairo);
+	cairo_set_source_u32(cairo, state->args.colors.layout_text);
+	cairo_fill(cairo);
+	cairo_restore(cairo);
+}
+
 static bool render_frame(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
 
@@ -100,16 +124,26 @@ static bool render_frame(struct swaylock_surface *surface) {
 	char *text = NULL;
 	const char *layout_text = NULL;
 
+	// PAM prompts and messages from --pam-interactive
+	const char *messages[MAX_PAM_INTERACTIVE + 1];
+	int message_count = interactive_messages(state, messages,
+		MAX_PAM_INTERACTIVE + 1);
+
 	bool draw_indicator = state->args.show_indicator &&
 		(state->auth_state != AUTH_STATE_IDLE ||
 			state->input_state != INPUT_STATE_IDLE ||
-			state->args.indicator_idle_visible);
+			state->args.indicator_idle_visible || message_count > 0 ||
+			interactive_verifying(state));
+	if (!draw_indicator) {
+		message_count = 0;
+	}
 
 	if (draw_indicator) {
 		if (state->input_state == INPUT_STATE_CLEAR) {
 			// This message has highest priority
 			text = "Cleared";
-		} else if (state->auth_state == AUTH_STATE_VALIDATING) {
+		} else if (state->auth_state == AUTH_STATE_VALIDATING ||
+				interactive_verifying(state)) {
 			text = "Verifying";
 		} else if (state->auth_state == AUTH_STATE_INVALID) {
 			text = "Wrong";
@@ -153,7 +187,9 @@ static bool render_frame(struct swaylock_surface *surface) {
 	int buffer_width = buffer_diameter;
 	int buffer_height = buffer_diameter;
 
-	if (text || layout_text) {
+	double box_padding = 4.0 * surface->scale;
+	double layout_box_height = 0;
+	if (text || layout_text || message_count > 0) {
 		cairo_set_antialias(state->test_cairo, CAIRO_ANTIALIAS_BEST);
 		configure_font_drawing(state->test_cairo, state, surface->subpixel, arc_radius);
 
@@ -167,10 +203,21 @@ static bool render_frame(struct swaylock_surface *surface) {
 		if (layout_text) {
 			cairo_text_extents_t extents;
 			cairo_font_extents_t fe;
-			double box_padding = 4.0 * surface->scale;
 			cairo_text_extents(state->test_cairo, layout_text, &extents);
 			cairo_font_extents(state->test_cairo, &fe);
-			buffer_height += fe.height + 2 * box_padding;
+			layout_box_height = fe.height + 2 * box_padding;
+			buffer_height += layout_box_height;
+			if (buffer_width < extents.width + 2 * box_padding) {
+				buffer_width = extents.width + 2 * box_padding;
+			}
+		}
+		for (int i = 0; i < message_count; ++i) {
+			cairo_text_extents_t extents;
+			cairo_font_extents_t fe;
+			cairo_text_extents(state->test_cairo, messages[i], &extents);
+			cairo_font_extents(state->test_cairo, &fe);
+			// with an "or" box between two messages
+			buffer_height += (i > 0 ? 2 : 1) * (fe.height + 2 * box_padding);
 			if (buffer_width < extents.width + 2 * box_padding) {
 				buffer_width = extents.width + 2 * box_padding;
 			}
@@ -321,7 +368,6 @@ static bool render_frame(struct swaylock_surface *surface) {
 			cairo_text_extents_t extents;
 			cairo_font_extents_t fe;
 			double x, y;
-			double box_padding = 4.0 * surface->scale;
 			cairo_text_extents(cairo, layout_text, &extents);
 			cairo_font_extents(cairo, &fe);
 			// upper left coordinates for box
@@ -342,8 +388,35 @@ static bool render_frame(struct swaylock_surface *surface) {
 			cairo_move_to(cairo,
 				x - extents.x_bearing + box_padding,
 				y + (fe.height - fe.descent) + box_padding);
-			cairo_set_source_u32(cairo, state->args.colors.layout_text);
-			cairo_show_text(cairo, layout_text);
+			show_layout_text(cairo, state, surface, layout_text);
+			cairo_new_sub_path(cairo);
+		}
+
+		// the PAM messages, in the same style below the layout
+		double message_y = buffer_diameter + layout_box_height;
+		for (int i = 0; i < message_count * 2 - 1; ++i) {
+			const char *text = i % 2 ? "or" : messages[i / 2];
+			cairo_text_extents_t extents;
+			cairo_font_extents_t fe;
+			double x, y;
+			cairo_text_extents(cairo, text, &extents);
+			cairo_font_extents(cairo, &fe);
+			x = (buffer_width / 2) - (extents.width / 2) - box_padding;
+			y = message_y;
+			message_y += fe.height + 2.0 * box_padding;
+
+			cairo_rectangle(cairo, x, y,
+				extents.width + 2.0 * box_padding,
+				fe.height + 2.0 * box_padding);
+			cairo_set_source_u32(cairo, state->args.colors.layout_background);
+			cairo_fill_preserve(cairo);
+			cairo_set_source_u32(cairo, state->args.colors.layout_border);
+			cairo_stroke(cairo);
+
+			cairo_move_to(cairo,
+				x - extents.x_bearing + box_padding,
+				y + (fe.height - fe.descent) + box_padding);
+			show_layout_text(cairo, state, surface, text);
 			cairo_new_sub_path(cairo);
 		}
 	}

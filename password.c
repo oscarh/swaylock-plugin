@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 #include "comm.h"
+#include "interactive.h"
 #include "log.h"
 #include "loop.h"
 #include "seat.h"
@@ -89,6 +90,7 @@ static void clear_password(void *data) {
 	state->input_state = INPUT_STATE_CLEAR;
 	schedule_input_idle(state);
 	clear_password_buffer(&state->password);
+	state->interactive.password_mode = false;
 	damage_state(state);
 }
 
@@ -128,19 +130,58 @@ static void submit_password(struct swaylock_state *state) {
 	damage_state(state);
 }
 
+// Whether typed text answers a prompt of --pam-interactive. Otherwise it is
+// a password for the regular backend: after Tab, or when it was typed before
+// the prompt appeared. A prompt that is not shown is never answered.
+static bool answers_prompt(struct swaylock_state *state) {
+	return state->args.pam_interactive && state->args.show_indicator &&
+		interactive_prompting(state) &&
+		!state->interactive.password_mode;
+}
+
+// With --pam-interactive, an empty Enter starts new conversations.
+static void submit(struct swaylock_state *state) {
+	if (state->args.pam_interactive) {
+		bool password_mode = state->interactive.password_mode;
+		state->interactive.password_mode = false;
+		if (!password_mode && interactive_prompting(state) &&
+				state->args.show_indicator) {
+			cancel_password_clear(state);
+			cancel_input_idle(state);
+			state->input_state = INPUT_STATE_IDLE;
+			interactive_respond(state, &state->password);
+			damage_state(state);
+			return;
+		}
+		if (state->password.len == 0 && !password_mode) {
+			// a double Enter must not end the check of the answer
+			if (!interactive_verifying(state)) {
+				interactive_start(state);
+			}
+			return;
+		}
+		if (state->args.no_password) {
+			clear_password_buffer(&state->password);
+			damage_state(state);
+			return;
+		}
+	}
+	submit_password(state);
+}
+
 static void update_highlight(struct swaylock_state *state) {
 	// Advance a random amount between 1/4 and 3/4 of a full turn
 	state->highlight_start =
 		(state->highlight_start + (rand() % 1024) + 512) % 2048;
 }
 
-void swaylock_handle_key(struct swaylock_state *state,
+static void handle_key(struct swaylock_state *state,
 		xkb_keysym_t keysym, uint32_t codepoint) {
 
 	switch (keysym) {
 	case XKB_KEY_KP_Enter: /* fallthrough */
 	case XKB_KEY_Return:
-		submit_password(state);
+		submit(state);
 		break;
 	case XKB_KEY_Delete:
 	case XKB_KEY_BackSpace:
@@ -188,7 +229,7 @@ void swaylock_handle_key(struct swaylock_state *state,
 	case XKB_KEY_d:
 	case XKB_KEY_j:
 		if (state->xkb.control) {
-			submit_password(state);
+			submit(state);
 			break;
 		}
 		// fallthrough
@@ -213,5 +254,51 @@ void swaylock_handle_key(struct swaylock_state *state,
 			damage_state(state);
 		}
 		break;
+	}
+}
+
+static bool is_modifier(xkb_keysym_t keysym) {
+	return (keysym >= XKB_KEY_Shift_L && keysym <= XKB_KEY_Hyper_R) ||
+		(keysym >= XKB_KEY_ISO_Lock && keysym <= XKB_KEY_ISO_Level5_Lock) ||
+		keysym == XKB_KEY_Mode_switch || keysym == XKB_KEY_Num_Lock;
+}
+
+void swaylock_handle_key(struct swaylock_state *state,
+		xkb_keysym_t keysym, uint32_t codepoint) {
+	if (state->args.pam_interactive) {
+		// Tab switches between answering prompts and typing a password,
+		// starting over with an empty buffer. It is never part of a
+		// password: typed by habit, it would make the password wrong.
+		if (keysym == XKB_KEY_Tab || keysym == XKB_KEY_ISO_Left_Tab) {
+			if (!state->args.no_password && state->args.show_indicator) {
+				state->interactive.password_mode =
+					!state->interactive.password_mode;
+				clear_password_buffer(&state->password);
+				damage_state(state);
+			}
+			return;
+		}
+		if ((keysym == XKB_KEY_space || keysym == XKB_KEY_Escape) &&
+				state->password.len == 0) {
+			if (keysym == XKB_KEY_Escape && state->interactive.password_mode) {
+				state->interactive.password_mode = false;
+				damage_state(state);
+				return;
+			}
+			if (interactive_start(state)) {
+				return;
+			}
+		}
+		// Not on modifiers: Shift before the first letter of a password
+		// would let a prompt appear while the buffer is still empty, and
+		// the password would then answer it.
+		if (!is_modifier(keysym)) {
+			interactive_wake(state);
+		}
+	}
+	size_t len = state->password.len;
+	handle_key(state, keysym, codepoint);
+	if (len == 0 && state->password.len > 0 && answers_prompt(state)) {
+		interactive_target_prompt(state);
 	}
 }

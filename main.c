@@ -22,6 +22,7 @@
 #include "background-image.h"
 #include "cairo.h"
 #include "comm.h"
+#include "interactive.h"
 #include "log.h"
 #include "loop.h"
 #include "password-buffer.h"
@@ -743,6 +744,7 @@ static void set_default_colors(struct swaylock_colors *colors) {
 	colors->layout_background = 0x000000C0;
 	colors->layout_border = 0x00000000;
 	colors->layout_text = 0xFFFFFFFF;
+	colors->layout_text_outline = 0x00000000;
 	colors->inside = (struct swaylock_colorset){
 		.input = 0x000000C0,
 		.cleared = 0xE5A445C0,
@@ -799,6 +801,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		LO_INSIDE_WRONG_COLOR,
 		LO_KEY_HL_COLOR,
 		LO_LAYOUT_TXT_COLOR,
+		LO_LAYOUT_TXT_OUTLINE_COLOR,
 		LO_LAYOUT_BG_COLOR,
 		LO_LAYOUT_BORDER_COLOR,
 		LO_LINE_COLOR,
@@ -821,6 +824,9 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		LO_PLUGIN_POINTER_HYSTERESIS,
 		LO_PLUGIN_COMMAND,
 		LO_PLUGIN_COMMAND_EACH,
+		LO_PAM_INTERACTIVE,
+		LO_PAM_INTERACTIVE_SERVICE,
+		LO_PAM_INTERACTIVE_NO_PASSWORD,
 	};
 
 	static struct option long_options[] = {
@@ -862,6 +868,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		{"layout-bg-color", required_argument, NULL, LO_LAYOUT_BG_COLOR},
 		{"layout-border-color", required_argument, NULL, LO_LAYOUT_BORDER_COLOR},
 		{"layout-text-color", required_argument, NULL, LO_LAYOUT_TXT_COLOR},
+		{"layout-text-outline-color", required_argument, NULL, LO_LAYOUT_TXT_OUTLINE_COLOR},
 		{"line-color", required_argument, NULL, LO_LINE_COLOR},
 		{"line-clear-color", required_argument, NULL, LO_LINE_CLEAR_COLOR},
 		{"line-caps-lock-color", required_argument, NULL, LO_LINE_CAPS_LOCK_COLOR},
@@ -882,6 +889,9 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		{"pointer-hysteresis", required_argument, NULL, LO_PLUGIN_POINTER_HYSTERESIS},
 		{"command", required_argument, NULL, LO_PLUGIN_COMMAND},
 		{"command-each", required_argument, NULL, LO_PLUGIN_COMMAND_EACH},
+		{"pam-interactive", no_argument, NULL, LO_PAM_INTERACTIVE},
+		{"pam-interactive-no-password", no_argument, NULL, LO_PAM_INTERACTIVE_NO_PASSWORD},
+		{"pam-interactive-service", required_argument, NULL, LO_PAM_INTERACTIVE_SERVICE},
 		{0, 0, 0, 0}
 	};
 
@@ -963,6 +973,8 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 			"Sets the color of the border of the box containing the layout text.\n"
 		"  --layout-text-color <color>      "
 			"Sets the color of the layout text.\n"
+		"  --layout-text-outline-color <color> "
+			"Sets the color of the outline around the layout text.\n"
 		"  --line-color <color>             "
 			"Sets the color of the line between the inside and ring.\n"
 		"  --line-clear-color <color>       "
@@ -1012,6 +1024,13 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 			"Indicates which program to run to draw backgrounds.\n"
 		"  --command-each <cmd>             "
 			"Like --command, but program is run once for each output\n"
+		"  --pam-interactive                "
+			"Show PAM prompts, e.g. for a fingerprint or security key.\n"
+		"  --pam-interactive-service <name> "
+			"PAM service for --pam-interactive; repeat to run several;\n"
+			"                                   an optional :label prefixes its messages.\n"
+		"  --pam-interactive-no-password    "
+			"Do not accept typed passwords, only prompt answers.\n"
 		"\n"
 		"All <color> options are of the form <rrggbb[aa]>.\n";
 
@@ -1213,6 +1232,11 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 				state->args.colors.layout_text = parse_color(optarg);
 			}
 			break;
+		case LO_LAYOUT_TXT_OUTLINE_COLOR:
+			if (state) {
+				state->args.colors.layout_text_outline = parse_color(optarg);
+			}
+			break;
 		case LO_LINE_COLOR:
 			if (state) {
 				state->args.colors.line.input = parse_color(optarg);
@@ -1337,6 +1361,38 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 				free(state->args.plugin_command);
 				state->args.plugin_command = strdup(optarg);
 				state->args.plugin_per_output = true;
+			}
+			break;
+		case LO_PAM_INTERACTIVE:
+			if (state) {
+				state->args.pam_interactive = true;
+			}
+			break;
+		case LO_PAM_INTERACTIVE_NO_PASSWORD:
+			if (state) {
+				state->args.no_password = true;
+			}
+			break;
+		case LO_PAM_INTERACTIVE_SERVICE:
+			if (state) {
+				int n = state->args.pam_interactive_service_count;
+				if (n == MAX_PAM_INTERACTIVE) {
+					swaylock_log(LOG_ERROR, "Too many --pam-interactive-service");
+					return 1;
+				}
+				char *service = strdup(optarg);
+				if (!service) {
+					swaylock_log(LOG_ERROR, "Out of memory");
+					return 1;
+				}
+				char *label = strchr(service, ':');
+				if (label) {
+					*label++ = '\0';
+				}
+				state->args.pam_interactive_services[n] = service;
+				state->args.pam_interactive_labels[n] =
+					label && label[0] ? label : NULL;
+				state->args.pam_interactive_service_count = n + 1;
 			}
 			break;
 		default:
@@ -2268,11 +2324,18 @@ int main(int argc, char **argv) {
 		.indicator_idle_visible = false,
 		.ready_fd = -1,
 		.plugin_command = NULL,
+		.pam_interactive = false,
+		.no_password = false,
 		.grace_time = 0.0f,
 		.grace_pointer_hysteresis = 10.0f,
 	};
 	wl_list_init(&state.images);
 	set_default_colors(&state.args.colors);
+	for (int i = 0; i < MAX_PAM_INTERACTIVE; ++i) {
+		state.interactive.workers[i].pid = -1;
+		state.interactive.workers[i].pidfd = -1;
+		state.interactive.workers[i].sock = -1;
+	}
 
 	char *config_path = NULL;
 	int result = parse_options(argc, argv, NULL, NULL, &config_path);
@@ -2301,6 +2364,20 @@ int main(int argc, char **argv) {
 			free(state.args.font);
 			return result;
 		}
+	}
+
+	// Refused before locking: the screen could otherwise not be unlocked.
+	if (state.args.pam_interactive && !interactive_supported()) {
+		swaylock_log(LOG_ERROR, "--pam-interactive needs swaylock-plugin "
+			"built with PAM, on Linux");
+		free(state.args.font);
+		return EXIT_FAILURE;
+	}
+	// Prompts are never answered without the indicator.
+	if (state.args.no_password && !state.args.show_indicator) {
+		swaylock_log(LOG_ERROR, "Ignoring --pam-interactive-no-password: "
+			"the indicator is off");
+		state.args.no_password = false;
 	}
 
 	if (line_mode == LM_INSIDE) {
@@ -2620,6 +2697,14 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	// Only now: before daemonize, a worker would be the child of the
+	// process that exits.
+	state.interactive.enabled = true;
+	state.interactive.target = -1;
+	if (state.args.pam_interactive && state.run_display) {
+		interactive_start(&state);
+	}
+
 	while (state.run_display) {
 		errno = 0;
 		if (wl_display_flush(state.display) == -1 && errno != EAGAIN) {
@@ -2632,10 +2717,16 @@ int main(int argc, char **argv) {
 		loop_poll(state.eventloop);
 	}
 
+	if (state.args.pam_interactive) {
+		interactive_cancel(&state);
+	}
 	ext_session_lock_v1_unlock_and_destroy(state.ext_session_lock_v1);
 	wl_display_roundtrip(state.display);
 
 	free(state.args.font);
+	for (int i = 0; i < state.args.pam_interactive_service_count; ++i) {
+		free(state.args.pam_interactive_services[i]);
+	}
 	cairo_destroy(state.test_cairo);
 	cairo_surface_destroy(state.test_surface);
 	return 0;

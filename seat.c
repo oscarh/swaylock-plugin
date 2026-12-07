@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
+#include "interactive.h"
 #include "log.h"
 #include "swaylock.h"
 #include "seat.h"
@@ -181,6 +182,7 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
 		uint32_t time, wl_fixed_t surface_x, wl_fixed_t surface_y) {
 	struct swaylock_seat *seat = data;
 	if (!seat->state->grace_timer) {
+		interactive_wake(seat->state);
 		return;
 	}
 	struct timespec current_time;
@@ -212,6 +214,8 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
 		/* unlock during grace period on click */
 		swaylock_log(LOG_DEBUG, "Mouse button action during grace period, unlocking");
 		seat->state->run_display = false;
+	} else {
+		interactive_wake(seat->state);
 	}
 }
 

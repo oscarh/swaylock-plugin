@@ -27,6 +27,48 @@ Locks your Wayland session.
 	the values of the compositor's _wl_output::name_ and _wl_output::description_
 	for the instance's output.
 
+*--pam-interactive*
+	Run a PAM conversation that shows its prompts and messages below the
+	indicator, for authentication such as a fingerprint reader or a security
+	key with a PIN. It uses the PAM services named by
+	*--pam-interactive-service*. The conversations start when the screen
+	locks, on Space, Escape or Enter with nothing typed, and on pointer
+	activity or a key press (other than a modifier) for those not running,
+	but not within two seconds after one ended.
+
+	While a prompt is shown, such as a security key's PIN request, typed
+	text answers it on Enter, unless that prompt has ended or another one came
+	first since; the text is then discarded. Tab switches to typing a
+	password instead, and back, also while no prompt is shown; Escape also
+	switches back. Text typed before a prompt appeared stays
+	a password, as does any text typed while no prompt is shown. Passwords
+	are checked through the regular PAM service, swaylock-plugin. Passwords
+	cannot start with a space or contain a Tab in this mode.
+
+	Conversations that fail without asking anything, such as one for a
+	security key that is not plugged in, start again on activity at most
+	every two seconds. A service whose stack fails without a prompt must
+	therefore not count failures towards a lockout, e.g. with pam_faillock.
+
+	Only that the PAM stack returns success decides whether the screen
+	unlocks, so each service's stack must ask for something: a stack that
+	succeeds without a prompt, or a missing service file (PAM then uses
+	_/etc/pam.d/other_), can unlock the screen.
+
+*--pam-interactive-service* <name>[:<label>]
+	The PAM service for *--pam-interactive*. The default is
+	_swaylock-plugin-interactive_. Give it up to four times to run a
+	conversation for each service at the same time, for example one for a
+	fingerprint reader and one for a security key, so that either can unlock.
+	Enter answers the first conversation that waits for an answer. The
+	optional label is shown before the service's messages, to tell which
+	device a prompt such as a PIN request comes from, for example
+	_swaylock-plugin-yubikey:YubiKey_.
+
+*--pam-interactive-no-password*
+	With *--pam-interactive*, do not accept typed passwords: typed text only
+	answers prompts, and Tab does nothing.
+
 *-C, --config* <path>
 	The config file to use. By default, the following paths are checked:
 	_$HOME/.swaylock/config_, _$XDG\_CONFIG\_HOME/swaylock/config_, and
@@ -175,6 +217,12 @@ Locks your Wayland session.
 
 *--layout-text-color* <rrggbb[aa]>
 	Sets the color of the layout text.
+
+*--layout-text-outline-color* <rrggbb[aa]>
+	Sets the color of an outline drawn around the layout text and the
+	*--pam-interactive* messages, which keeps them readable without a box
+	behind them (see *--layout-bg-color*). The default is transparent: no
+	outline.
 
 *--line-color* <rrggbb[aa]>
 	Sets the color of the line between the inside and ring.

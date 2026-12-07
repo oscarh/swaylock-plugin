@@ -28,9 +28,9 @@ void loop_destroy(struct loop *loop);
 void loop_poll(struct loop *loop);
 
 /**
- * Add a file descriptor to the loop.
+ * Add a file descriptor to the loop. Returns false if out of memory.
  */
-void loop_add_fd(struct loop *loop, int fd, short mask,
+bool loop_add_fd(struct loop *loop, int fd, short mask,
 		void (*func)(int fd, short mask, void *data), void *data);
 
 /**

@@ -2,6 +2,8 @@
 #define _SWAYLOCK_H
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
+#include <time.h>
 #include <wayland-client.h>
 #include <wayland-server-core.h>
 #include "background-image.h"
@@ -31,6 +33,28 @@ enum input_state {
 	INPUT_STATE_NEUTRAL, // pressed a key (like Ctrl) that did nothing
 };
 
+#define MAX_PAM_INTERACTIVE 4
+
+struct swaylock_state;
+
+// A --pam-interactive conversation, run by a worker process
+struct swaylock_interactive_worker {
+	struct swaylock_state *state;
+	const char *service;
+	const char *label; // shown before its messages, or NULL
+	pid_t pid; // or -1
+	int pidfd; // signals go through it, never to a reused pid; or -1
+	int sock; // SOCK_SEQPACKET to the worker, or -1
+	bool prompting; // the worker waits for an answer
+	bool verifying; // an answer was sent, the result is pending
+	unsigned prompt_seq; // counts prompts, to tell them apart
+	// a prompt was answered or the PAM stack reported an error, so a
+	// failure is worth showing
+	bool attempted;
+	char *message; // latest prompt or message, shown below the indicator
+	struct timespec started, ended; // of the last conversation
+};
+
 struct swaylock_colorset {
 	uint32_t input;
 	uint32_t cleared;
@@ -49,6 +73,7 @@ struct swaylock_colors {
 	uint32_t layout_background;
 	uint32_t layout_border;
 	uint32_t layout_text;
+	uint32_t layout_text_outline;
 	struct swaylock_colorset inside;
 	struct swaylock_colorset line;
 	struct swaylock_colorset ring;
@@ -78,6 +103,12 @@ struct swaylock_args {
 	bool indicator_idle_visible;
 	char *plugin_command;
 	bool plugin_per_output;
+	bool pam_interactive;
+	bool no_password; // typed text only ever answers prompts
+	char *pam_interactive_services[MAX_PAM_INTERACTIVE];
+	// point into the service strings, or NULL
+	const char *pam_interactive_labels[MAX_PAM_INTERACTIVE];
+	int pam_interactive_service_count;
 	/* negative values = no grace; unit: seconds */
 	float grace_time;
 	/* max number of pixels/sec mouse motion which will be ignored */
@@ -460,6 +491,18 @@ struct swaylock_state {
 	bool start_clientless_mode;
 	struct loop_timer *grace_timer; // timer for grace period to end
 	int sleep_comm_r, sleep_comm_w;
+
+	// --pam-interactive
+	struct {
+		bool enabled; // set once the screen is locked
+		// Tab: typed text is a password even while a prompt is shown
+		bool password_mode;
+		// the prompt the typed text answers: worker index or -1, and
+		// its prompt_seq
+		int target;
+		unsigned target_seq;
+		struct swaylock_interactive_worker workers[MAX_PAM_INTERACTIVE];
+	} interactive;
 
 	// for nested server, output was destroyed
 	struct wl_list stale_wl_output_resources;

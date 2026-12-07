@@ -145,6 +145,13 @@ sources = [
 	'unicode.c',
 ]
 
+# interactive.c needs pidfds and close_range.
+if libpam.found() and host_machine.system() == 'linux'
+	sources += ['interactive.c']
+else
+	sources += ['interactive-stub.c']
+endif
+
 if libpam.found()
 	sources += ['pam.c']
 	dependencies += [libpam]
